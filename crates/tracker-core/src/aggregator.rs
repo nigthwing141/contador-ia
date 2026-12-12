@@ -94,3 +94,15 @@ pub struct ModelRateRow {
     pub output_per_m: f64,
     pub cached_per_m: f64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelBreakdownRow {
+    pub source_stream: SourceStream,
+    pub provider: String,
+    pub model_name: String,
+    pub total_requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub estimated_cost_usd: f64,
+}

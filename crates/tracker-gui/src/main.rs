@@ -14,8 +14,8 @@ use tracker_collectors::{
 };
 use tracker_core::aggregator::SummaryPeriod;
 use tracker_core::{
-    BudgetUpdate, DailySeriesPoint, ModelRateRow, SourceStream, SummaryResponse, TrackerDb,
-    UiSettings, UsageEventRow,
+    BudgetUpdate, DailySeriesPoint, ModelBreakdownRow, ModelRateRow, SourceStream, StreamSummary,
+    SummaryResponse, TrackerDb, UiSettings, UsageEventRow,
 };
 
 #[derive(Parser)]
@@ -35,6 +35,13 @@ enum Tab {
     Dashboard,
     Settings,
     Events,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventManagerFilter {
+    All,
+    Antigravity,
+    OpenCodeBifrost,
 }
 
 #[derive(Debug, Clone)]
@@ -62,9 +69,11 @@ struct ContadorApp {
     period: SummaryPeriod,
     settings: UiSettings,
     summary: Option<SummaryResponse>,
+    breakdown: Vec<ModelBreakdownRow>,
     daily_series: Vec<DailySeriesPoint>,
     recent_events: Vec<UsageEventRow>,
-    event_filter: Option<SourceStream>,
+    event_filter: EventManagerFilter,
+    model_filter: String,
     budgets: BTreeMap<usize, BudgetDraft>,
     rates: Vec<ModelRateRow>,
     env_draft: EnvDraft,
@@ -153,9 +162,11 @@ impl ContadorApp {
             period: SummaryPeriod::Month,
             settings,
             summary: None,
+            breakdown: Vec::new(),
             daily_series: Vec::new(),
             recent_events: Vec::new(),
-            event_filter: None,
+            event_filter: EventManagerFilter::All,
+            model_filter: String::new(),
             budgets: BTreeMap::new(),
             rates,
             env_draft,
@@ -192,12 +203,19 @@ impl ContadorApp {
             }
             self.summary = Some(summary);
         }
+        if let Ok(breakdown) = self.rt.block_on(self.db.get_model_breakdown(self.period)) {
+            self.breakdown = breakdown;
+        }
         if let Ok(series) = self.rt.block_on(self.db.get_daily_series(14)) {
             self.daily_series = series;
         }
+        let db_stream_filter = match self.event_filter {
+            EventManagerFilter::Antigravity => Some(SourceStream::AntigravityGeminiPro),
+            _ => None,
+        };
         if let Ok(events) = self
             .rt
-            .block_on(self.db.get_recent_events(self.event_filter, 100))
+            .block_on(self.db.get_recent_events(db_stream_filter, 200))
         {
             self.recent_events = events;
         }
@@ -218,6 +236,111 @@ impl ContadorApp {
             _ => Visuals::dark(),
         };
         ctx.set_visuals(visuals);
+    }
+
+    fn render_manager_card(
+        &self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        title: &str,
+        subtitle: &str,
+        accent: Color32,
+        requests: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        cached_tokens: i64,
+        cost_usd: f64,
+        limit_usd: f64,
+        alert_triggered: bool,
+        models: &[&ModelBreakdownRow],
+    ) {
+        let pct = if limit_usd > 0.0 {
+            (cost_usd / limit_usd) * 100.0
+        } else {
+            0.0
+        };
+
+        ui.group(|ui| {
+            ui.set_min_height(245.0);
+            ui.horizontal(|ui| {
+                ui.colored_label(accent, "●");
+                ui.label(RichText::new(title).strong().size(16.0));
+            });
+            if alert_triggered {
+                ui.colored_label(
+                    Color32::from_rgb(245, 158, 11),
+                    format!("⚠ ALERTA CUOTA ({pct:.1}%)"),
+                );
+            } else {
+                ui.small(subtitle);
+            }
+            ui.separator();
+
+            egui::Grid::new(format!("mgr_grid_{id_salt}"))
+                .num_columns(2)
+                .spacing([14.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Solicitudes:");
+                    ui.strong(format_num(requests));
+                    ui.end_row();
+
+                    ui.label("Entrada:");
+                    ui.strong(format_num(input_tokens));
+                    ui.end_row();
+
+                    ui.label("Salida:");
+                    ui.strong(format_num(output_tokens));
+                    ui.end_row();
+
+                    if self.settings.show_cached_tokens {
+                        ui.label("Caché:");
+                        ui.strong(format_num(cached_tokens));
+                        ui.end_row();
+                    }
+
+                    ui.label("Costo total:");
+                    ui.strong(format!("${cost_usd:.4} USD"));
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .fill(accent)
+                    .text(format!("{pct:.1}% de ${limit_usd:.2} USD")),
+            );
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(RichText::new("Modelos utilizados:").strong().size(13.0));
+            if models.is_empty() {
+                ui.small("Sin actividad registrada en este período.");
+            } else {
+                egui::Grid::new(format!("models_grid_{id_salt}"))
+                    .num_columns(4)
+                    .spacing([10.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.small(RichText::new("Modelo IA").strong());
+                        ui.small(RichText::new("Req").strong());
+                        ui.small(RichText::new("Tokens").strong());
+                        ui.small(RichText::new("Costo").strong());
+                        ui.end_row();
+
+                        for m in models {
+                            let m_color = self.stream_color(m.source_stream);
+                            ui.horizontal(|ui| {
+                                ui.colored_label(m_color, "■");
+                                ui.small(format!("{} / {}", m.provider, m.model_name));
+                            });
+                            ui.small(format_num(m.total_requests));
+                            ui.small(format_num(m.input_tokens + m.output_tokens));
+                            ui.small(format!("${:.4}", m.estimated_cost_usd));
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui) {
@@ -273,109 +396,147 @@ impl ContadorApp {
         ui.add_space(10.0);
 
         if let Some(summary) = &self.summary {
-            ui.columns(3, |cols| {
-                for (i, s) in summary.streams.iter().enumerate() {
-                    let accent = self.stream_color(s.source_stream);
-                    cols[i].group(|ui| {
-                        ui.set_min_height(185.0);
-                        ui.horizontal(|ui| {
-                            ui.colored_label(accent, "●");
-                            ui.label(RichText::new(&s.label).strong().size(15.5));
-                        });
-                        if s.alert_triggered {
-                            ui.colored_label(
-                                Color32::from_rgb(245, 158, 11),
-                                format!("⚠ ALERTA CUOTA ({:.1}%)", s.budget_used_pct),
-                            );
-                        } else {
-                            ui.small(s.source_stream.as_str());
-                        }
-                        ui.separator();
+            let agy = summary
+                .streams
+                .iter()
+                .find(|s| s.source_stream == SourceStream::AntigravityGeminiPro);
+            let oc_streams: Vec<&StreamSummary> = summary
+                .streams
+                .iter()
+                .filter(|s| s.source_stream != SourceStream::AntigravityGeminiPro)
+                .collect();
 
-                        egui::Grid::new(format!("card_grid_{i}"))
-                            .num_columns(2)
-                            .spacing([14.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label("Solicitudes:");
-                                ui.strong(format_num(s.total_requests));
-                                ui.end_row();
+            let agy_models: Vec<&ModelBreakdownRow> = self
+                .breakdown
+                .iter()
+                .filter(|m| m.source_stream == SourceStream::AntigravityGeminiPro)
+                .collect();
+            let oc_models: Vec<&ModelBreakdownRow> = self
+                .breakdown
+                .iter()
+                .filter(|m| m.source_stream != SourceStream::AntigravityGeminiPro)
+                .collect();
 
-                                ui.label("Entrada:");
-                                ui.strong(format_num(s.input_tokens));
-                                ui.end_row();
-
-                                ui.label("Salida:");
-                                ui.strong(format_num(s.output_tokens));
-                                ui.end_row();
-
-                                if self.settings.show_cached_tokens {
-                                    ui.label("Caché:");
-                                    ui.strong(format_num(s.cached_tokens));
-                                    ui.end_row();
-                                }
-
-                                ui.label("Costo estimado:");
-                                ui.strong(format!("${:.4} USD", s.estimated_cost_usd));
-                                ui.end_row();
-                            });
-
-                        ui.add_space(6.0);
-                        let frac = (s.budget_used_pct / 100.0).clamp(0.0, 1.0) as f32;
-                        let bar = egui::ProgressBar::new(frac)
-                            .fill(accent)
-                            .text(format!(
-                                "{:.1}% de ${:.2} USD",
-                                s.budget_used_pct, s.monthly_limit_usd
-                            ));
-                        ui.add(bar);
-                    });
+            ui.columns(2, |cols| {
+                // Gestor 1: Antigravity
+                if let Some(s) = agy {
+                    self.render_manager_card(
+                        &mut cols[0],
+                        "antigravity",
+                        "Antigravity",
+                        "Sesiones locales (Gemini Pro)",
+                        self.stream_color(SourceStream::AntigravityGeminiPro),
+                        s.total_requests,
+                        s.input_tokens,
+                        s.output_tokens,
+                        s.cached_tokens,
+                        s.estimated_cost_usd,
+                        s.monthly_limit_usd,
+                        s.alert_triggered,
+                        &agy_models,
+                    );
                 }
+
+                // Gestor 2: OpenCode + Bifrost (unificado por gestor, diferenciado por modelo)
+                let oc_req: i64 = oc_streams.iter().map(|s| s.total_requests).sum();
+                let oc_in: i64 = oc_streams.iter().map(|s| s.input_tokens).sum();
+                let oc_out: i64 = oc_streams.iter().map(|s| s.output_tokens).sum();
+                let oc_cached: i64 = oc_streams.iter().map(|s| s.cached_tokens).sum();
+                let oc_cost: f64 = oc_streams.iter().map(|s| s.estimated_cost_usd).sum();
+                let oc_limit: f64 = oc_streams.iter().map(|s| s.monthly_limit_usd).sum();
+                let oc_alert = oc_streams.iter().any(|s| s.alert_triggered);
+
+                self.render_manager_card(
+                    &mut cols[1],
+                    "opencode_bifrost",
+                    "OpenCode + Bifrost",
+                    "Gestor unificado (diferenciado por modelo IA)",
+                    self.stream_color(SourceStream::BifrostOpencodeGemini),
+                    oc_req,
+                    oc_in,
+                    oc_out,
+                    oc_cached,
+                    oc_cost,
+                    oc_limit,
+                    oc_alert,
+                    &oc_models,
+                );
             });
 
             ui.add_space(12.0);
             let show_cost = self.settings.chart_metric == "cost";
 
             ui.columns(2, |cols| {
-                // Gráfica 1: Comparativa por flujo (Barras)
+                // Gráfica 1: Comparativa por modelo y gestor
                 cols[0].group(|ui| {
                     ui.label(
                         RichText::new(if show_cost {
-                            "Comparativa por Flujo (Costo USD)"
+                            "Consumo por Modelo de IA (Costo USD)"
                         } else {
-                            "Comparativa por Flujo (Tokens Totales)"
+                            "Consumo por Modelo de IA (Tokens Totales)"
                         })
                         .strong(),
                     );
-                    let mut bars = Vec::with_capacity(summary.streams.len());
-                    for (idx, s) in summary.streams.iter().enumerate() {
-                        let val = if show_cost {
-                            s.estimated_cost_usd
-                        } else {
-                            (s.input_tokens + s.output_tokens) as f64
-                        };
+
+                    let mut labels: Vec<String> = Vec::new();
+                    let mut bars = Vec::new();
+
+                    if self.breakdown.is_empty() {
+                        labels.push("Antigravity".to_string());
+                        labels.push("OpenCode + Bifrost".to_string());
                         bars.push(
-                            Bar::new((idx + 1) as f64, val)
-                                .width(0.55)
-                                .name(&s.label)
-                                .fill(self.stream_color(s.source_stream)),
+                            Bar::new(1.0, 0.0)
+                                .width(0.5)
+                                .name("Antigravity")
+                                .fill(self.stream_color(SourceStream::AntigravityGeminiPro)),
                         );
+                        bars.push(
+                            Bar::new(2.0, 0.0)
+                                .width(0.5)
+                                .name("OpenCode + Bifrost")
+                                .fill(self.stream_color(SourceStream::BifrostOpencodeGemini)),
+                        );
+                    } else {
+                        for (idx, m) in self.breakdown.iter().enumerate() {
+                            let val = if show_cost {
+                                m.estimated_cost_usd
+                            } else {
+                                (m.input_tokens + m.output_tokens) as f64
+                            };
+                            let prefix = if m.source_stream == SourceStream::AntigravityGeminiPro {
+                                "AGY"
+                            } else {
+                                "OC"
+                            };
+                            let label = format!("{prefix}: {}", m.model_name);
+                            labels.push(label.clone());
+                            bars.push(
+                                Bar::new((idx + 1) as f64, val)
+                                    .width(0.55)
+                                    .name(label)
+                                    .fill(self.stream_color(m.source_stream)),
+                            );
+                        }
                     }
-                    let chart = BarChart::new("Comparativa", bars).color(Color32::LIGHT_BLUE);
+
+                    let chart = BarChart::new("Modelos", bars);
                     Plot::new("plot_bars")
                         .height(250.0)
                         .legend(Legend::default())
-                        .x_axis_formatter(|mark, _| match mark.value.round() as i64 {
-                            1 => "Antigravity".to_string(),
-                            2 => "Bifrost Gemini".to_string(),
-                            3 => "Bifrost Claude".to_string(),
-                            _ => String::new(),
+                        .x_axis_formatter(move |mark, _| {
+                            let idx = mark.value.round() as isize - 1;
+                            if idx >= 0 {
+                                labels.get(idx as usize).cloned().unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
                         })
                         .show(ui, |plot_ui| {
                             plot_ui.bar_chart(chart);
                         });
                 });
 
-                // Gráfica 2: Evolución diaria últimos 14 días (Líneas)
+                // Gráfica 2: Evolución diaria últimos 14 días
                 cols[1].group(|ui| {
                     ui.label(
                         RichText::new(if show_cost {
@@ -390,22 +551,18 @@ impl ContadorApp {
                         self.daily_series.iter().map(|p| p.day.clone()).collect();
                     days.sort();
                     days.dedup();
+                    let days_axis = days.clone();
 
                     Plot::new("plot_daily")
                         .height(250.0)
                         .legend(Legend::default())
                         .x_axis_formatter(move |mark, _| {
                             let idx = mark.value.round() as usize;
-                            days.get(idx).cloned().unwrap_or_default()
+                            days_axis.get(idx).cloned().unwrap_or_default()
                         })
                         .show(ui, |plot_ui| {
-                            let mut day_list: Vec<String> =
-                                self.daily_series.iter().map(|p| p.day.clone()).collect();
-                            day_list.sort();
-                            day_list.dedup();
-
                             for stream in SourceStream::ALL {
-                                let pts: PlotPoints<'_> = day_list
+                                let pts: PlotPoints<'_> = days
                                     .iter()
                                     .enumerate()
                                     .map(|(i, day)| {
@@ -470,7 +627,7 @@ impl ContadorApp {
                 );
 
                 ui.add_space(6.0);
-                ui.label(RichText::new("Colores por flujo:").strong());
+                ui.label(RichText::new("Colores por gestor y tipo de modelo:").strong());
                 ui.horizontal(|ui| {
                     let mut c1 = parse_hex_color(
                         &self.settings.color_antigravity,
@@ -485,7 +642,7 @@ impl ContadorApp {
                         &self.settings.color_bifrost_gemini,
                         Color32::from_rgb(52, 211, 153),
                     );
-                    ui.label("Bifrost Gemini:");
+                    ui.label("OpenCode (Gemini):");
                     if ui.color_edit_button_srgba(&mut c2).changed() {
                         self.settings.color_bifrost_gemini = color_to_hex(c2);
                     }
@@ -494,7 +651,7 @@ impl ContadorApp {
                         &self.settings.color_bifrost_claude,
                         Color32::from_rgb(245, 158, 11),
                     );
-                    ui.label("Bifrost Claude:");
+                    ui.label("OpenCode (Claude):");
                     if ui.color_edit_button_srgba(&mut c3).changed() {
                         self.settings.color_bifrost_claude = color_to_hex(c3);
                     }
@@ -520,7 +677,7 @@ impl ContadorApp {
 
             // 2. Presupuestos
             ui.group(|ui| {
-                ui.heading("💰 Presupuestos y Alertas por Flujo");
+                ui.heading("💰 Presupuestos y Alertas");
                 if let Some(summary) = &self.summary {
                     let labels: Vec<(usize, SourceStream, String)> = summary
                         .streams
@@ -533,7 +690,7 @@ impl ContadorApp {
                         .num_columns(3)
                         .spacing([12.0, 6.0])
                         .show(ui, |ui| {
-                            ui.strong("Flujo");
+                            ui.strong("Flujo / Modelo");
                             ui.strong("Límite mensual (USD)");
                             ui.strong("Umbral Alerta (%)");
                             ui.end_row();
@@ -574,7 +731,7 @@ impl ContadorApp {
 
             ui.add_space(10.0);
 
-            // 3. Credenciales .env (separación estricta)
+            // 3. Credenciales .env
             ui.group(|ui| {
                 ui.heading("🔑 Credenciales e Integración (.env)");
                 ui.small("Antigravity NO usa API key aquí (lee sesiones locales). Las claves siguientes son exclusivas para OpenCode + Bifrost.");
@@ -644,7 +801,7 @@ impl ContadorApp {
 
             ui.add_space(10.0);
 
-            // 4. Tarifas por modelo (USD / 1M tokens)
+            // 4. Tarifas por modelo
             ui.group(|ui| {
                 ui.heading("📈 Tarifas por Modelo (USD / 1M tokens)");
                 egui::Grid::new("rates_grid")
@@ -659,9 +816,21 @@ impl ContadorApp {
 
                         for rate in &mut self.rates {
                             ui.label(&rate.pattern);
-                            ui.add(egui::DragValue::new(&mut rate.input_per_m).speed(0.05).range(0.0..=500.0));
-                            ui.add(egui::DragValue::new(&mut rate.output_per_m).speed(0.05).range(0.0..=500.0));
-                            ui.add(egui::DragValue::new(&mut rate.cached_per_m).speed(0.01).range(0.0..=500.0));
+                            ui.add(
+                                egui::DragValue::new(&mut rate.input_per_m)
+                                    .speed(0.05)
+                                    .range(0.0..=500.0),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut rate.output_per_m)
+                                    .speed(0.05)
+                                    .range(0.0..=500.0),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut rate.cached_per_m)
+                                    .speed(0.01)
+                                    .range(0.0..=500.0),
+                            );
                             ui.end_row();
                         }
                     });
@@ -677,22 +846,30 @@ impl ContadorApp {
     }
 
     fn render_events(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Filtrar flujo:").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Gestor:").strong());
             for (label, opt) in [
-                ("Todos", None),
-                ("Antigravity", Some(SourceStream::AntigravityGeminiPro)),
-                ("Bifrost Gemini", Some(SourceStream::BifrostOpencodeGemini)),
-                ("Bifrost Claude", Some(SourceStream::BifrostOpencodeClaude)),
+                ("Todos", EventManagerFilter::All),
+                ("Antigravity", EventManagerFilter::Antigravity),
+                ("OpenCode + Bifrost", EventManagerFilter::OpenCodeBifrost),
             ] {
                 if ui.selectable_label(self.event_filter == opt, label).clicked() {
                     self.event_filter = opt;
                     self.reload_data();
                 }
             }
+
+            ui.separator();
+            ui.label(RichText::new("Filtrar modelo:").strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.model_filter)
+                    .hint_text("ej. gemini, claude...")
+                    .desired_width(180.0),
+            );
         });
         ui.separator();
 
+        let model_needle = self.model_filter.trim().to_ascii_lowercase();
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("events_table")
                 .striped(true)
@@ -700,8 +877,8 @@ impl ContadorApp {
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
                     ui.strong("Fecha UTC");
-                    ui.strong("Flujo");
-                    ui.strong("Modelo");
+                    ui.strong("Gestor");
+                    ui.strong("Modelo IA");
                     ui.strong("Input");
                     ui.strong("Output");
                     ui.strong("Costo USD");
@@ -709,12 +886,27 @@ impl ContadorApp {
                     ui.end_row();
 
                     for ev in &self.recent_events {
+                        if self.event_filter == EventManagerFilter::OpenCodeBifrost
+                            && ev.source_stream == SourceStream::AntigravityGeminiPro
+                        {
+                            continue;
+                        }
+                        if !model_needle.is_empty()
+                            && !ev.model_name.to_ascii_lowercase().contains(&model_needle)
+                        {
+                            continue;
+                        }
+
+                        let manager_name = if ev.source_stream == SourceStream::AntigravityGeminiPro
+                        {
+                            "Antigravity"
+                        } else {
+                            "OpenCode + Bifrost"
+                        };
+
                         ui.label(&ev.timestamp_utc.chars().take(19).collect::<String>());
-                        ui.colored_label(
-                            self.stream_color(ev.source_stream),
-                            ev.source_stream.display_name(),
-                        );
-                        ui.label(&ev.model_name);
+                        ui.label(manager_name);
+                        ui.colored_label(self.stream_color(ev.source_stream), &ev.model_name);
                         ui.label(format_num(ev.input_tokens));
                         ui.label(format_num(ev.output_tokens));
                         ui.label(format!("${:.4}", ev.estimated_cost_usd));
@@ -796,8 +988,8 @@ fn main() -> anyhow::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([840.0, 560.0])
+            .with_inner_size([1160.0, 780.0])
+            .with_min_inner_size([860.0, 580.0])
             .with_title("Contador Unificado de Consumo IA — spark 343"),
         ..Default::default()
     };

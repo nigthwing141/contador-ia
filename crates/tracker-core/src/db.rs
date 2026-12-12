@@ -1,16 +1,24 @@
 use crate::aggregator::{
-    BudgetUpdate, DailySeriesPoint, ModelRateRow, StreamSummary, SummaryPeriod, SummaryResponse,
-    UiSettings, UsageEventRow,
+    BudgetUpdate, DailySeriesPoint, ModelBreakdownRow, ModelRateRow, StreamSummary, SummaryPeriod,
+    SummaryResponse, UiSettings, UsageEventRow,
 };
 use crate::models::{NewUsageEvent, SourceStream};
 use anyhow::Context;
-use chrono::{Datelike, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
 
 const MIGRATION_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+
+fn period_prefix(period: SummaryPeriod, now: DateTime<Utc>) -> String {
+    match period {
+        SummaryPeriod::Day => format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day()),
+        SummaryPeriod::Month => format!("{:04}-{:02}", now.year(), now.month()),
+        SummaryPeriod::All => String::new(),
+    }
+}
 
 #[derive(Clone)]
 pub struct TrackerDb {
@@ -95,11 +103,7 @@ impl TrackerDb {
 
     pub async fn get_summary(&self, period: SummaryPeriod) -> anyhow::Result<SummaryResponse> {
         let now = Utc::now();
-        let since_prefix = match period {
-            SummaryPeriod::Day => format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day()),
-            SummaryPeriod::Month => format!("{:04}-{:02}", now.year(), now.month()),
-            SummaryPeriod::All => String::new(),
-        };
+        let since_prefix = period_prefix(period, now);
 
         let rows = sqlx::query(
             r#"
@@ -167,6 +171,52 @@ impl TrackerDb {
             generated_at_utc: now.to_rfc3339(),
             streams,
         })
+    }
+
+    pub async fn get_model_breakdown(
+        &self,
+        period: SummaryPeriod,
+    ) -> anyhow::Result<Vec<ModelBreakdownRow>> {
+        let now = Utc::now();
+        let since_prefix = period_prefix(period, now);
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                source_stream,
+                provider,
+                model_name,
+                COUNT(id) AS total_requests,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS estimated_cost_usd
+            FROM usage_events
+            WHERE (? = '' OR timestamp_utc LIKE ? || '%')
+            GROUP BY source_stream, provider, model_name
+            ORDER BY estimated_cost_usd DESC, (input_tokens + output_tokens) DESC
+            "#,
+        )
+        .bind(&since_prefix)
+        .bind(&since_prefix)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut list = Vec::with_capacity(rows.len());
+        for row in rows {
+            let stream_raw: String = row.get("source_stream");
+            list.push(ModelBreakdownRow {
+                source_stream: SourceStream::from_str(&stream_raw)?,
+                provider: row.get("provider"),
+                model_name: row.get("model_name"),
+                total_requests: row.get("total_requests"),
+                input_tokens: row.get("input_tokens"),
+                output_tokens: row.get("output_tokens"),
+                cached_tokens: row.get("cached_tokens"),
+                estimated_cost_usd: row.get("estimated_cost_usd"),
+            });
+        }
+        Ok(list)
     }
 
     pub async fn get_daily_series(&self, days: i64) -> anyhow::Result<Vec<DailySeriesPoint>> {
@@ -420,6 +470,9 @@ mod tests {
 
         let series = db.get_daily_series(7).await?;
         assert_eq!(series.len(), 3);
+
+        let breakdown = db.get_model_breakdown(SummaryPeriod::Month).await?;
+        assert_eq!(breakdown.len(), 3);
 
         let mut custom_ui = db.get_ui_settings().await?;
         custom_ui.theme = "light".into();

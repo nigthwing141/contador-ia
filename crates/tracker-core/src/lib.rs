@@ -4,8 +4,8 @@ pub mod models;
 pub mod pricing;
 
 pub use aggregator::{
-    BudgetUpdate, DailySeriesPoint, ModelRateRow, StreamSummary, SummaryPeriod, SummaryResponse,
-    UiSettings, UsageEventRow,
+    BudgetUpdate, DailySeriesPoint, ModelBreakdownRow, ModelRateRow, StreamSummary, SummaryPeriod,
+    SummaryResponse, UiSettings, UsageEventRow,
 };
 pub use db::TrackerDb;
 pub use models::{NewUsageEvent, SourceStream};
