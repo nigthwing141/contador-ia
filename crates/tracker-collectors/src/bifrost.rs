@@ -1,6 +1,12 @@
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::str::FromStr;
+use tracing::{info, warn};
 use tracker_core::models::compute_event_hash;
 use tracker_core::{estimate_cost_usd, NewUsageEvent, SourceStream, TrackerDb};
 
@@ -102,4 +108,40 @@ pub async fn ingest_bifrost_payload(
     };
 
     db.insert_event(&event).await
+}
+
+async fn handle_bifrost_webhook(
+    State(db): State<TrackerDb>,
+    headers: HeaderMap,
+    Json(payload): Json<BifrostWebhookPayload>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let header_stream = headers
+        .get("x-tracker-stream")
+        .and_then(|v| v.to_str().ok());
+    let inserted = ingest_bifrost_payload(&db, header_stream, payload)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "inserted": inserted })))
+}
+
+/// Receptor local ligero en 127.0.0.1 para recibir webhooks JSON de Bifrost (sin interfaz web).
+pub fn spawn_bifrost_listener(db: TrackerDb, bind_addr: SocketAddr) {
+    tokio::spawn(async move {
+        if !bind_addr.ip().is_loopback() {
+            warn!("Receptor Bifrost rechazado: {bind_addr} no es localhost");
+            return;
+        }
+        let app = Router::new()
+            .route("/ingest/bifrost", post(handle_bifrost_webhook))
+            .with_state(db);
+        match tokio::net::TcpListener::bind(bind_addr).await {
+            Ok(listener) => {
+                info!("Receptor webhook Bifrost activo en http://{bind_addr}/ingest/bifrost");
+                if let Err(err) = axum::serve(listener, app).await {
+                    warn!("Receptor Bifrost detenido: {err}");
+                }
+            }
+            Err(err) => warn!("No se pudo abrir puerto webhook {bind_addr}: {err}"),
+        }
+    });
 }

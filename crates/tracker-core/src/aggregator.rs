@@ -40,3 +40,57 @@ pub struct BudgetUpdate {
     pub monthly_token_limit: Option<i64>,
     pub alert_threshold_pct: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailySeriesPoint {
+    pub day: String,
+    pub source_stream: SourceStream,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageEventRow {
+    pub id: i64,
+    pub timestamp_utc: String,
+    pub source_stream: SourceStream,
+    pub model_name: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub is_estimated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiSettings {
+    pub theme: String,
+    pub ui_scale: f32,
+    pub show_cached_tokens: bool,
+    pub chart_metric: String,
+    pub color_antigravity: String,
+    pub color_bifrost_gemini: String,
+    pub color_bifrost_claude: String,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            ui_scale: 1.05,
+            show_cached_tokens: true,
+            chart_metric: "tokens".to_string(),
+            color_antigravity: "#38BDF8".to_string(),
+            color_bifrost_gemini: "#34D399".to_string(),
+            color_bifrost_claude: "#F59E0B".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelRateRow {
+    pub pattern: String,
+    pub input_per_m: f64,
+    pub output_per_m: f64,
+    pub cached_per_m: f64,
+}

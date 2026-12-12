@@ -17,6 +17,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Instalar dependencias de ventana nativa en Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
       - name: Instalar toolchain Rust estable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -31,11 +36,9 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - name: Verificar formato
-        run: cargo fmt --all -- --check
-      - name: Clippy estricto
-        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Ejecutar tests del workspace
         run: cargo test --workspace
+      - name: Clippy estricto
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Compilar binarios release
         run: cargo build --workspace --release

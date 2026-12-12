@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "crates/tracker-core",
     "crates/tracker-collectors",
-    "crates/tracker-server",
+    "crates/tracker-gui",
     "crates/tracker-cli",
 ]
 
@@ -19,13 +19,13 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 comfy-table = "7.1"
 dotenvy = "0.15"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+egui_plot = "0.39"
 notify = "6.1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros"] }
 tokio = { version = "1.41", features = ["full"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

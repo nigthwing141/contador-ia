@@ -1,17 +1,19 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use comfy_table::{presets::UTF8_FULL, Table};
-use serde_json::Value;
-use tracker_core::{BudgetUpdate, SourceStream, SummaryResponse};
+use std::path::PathBuf;
+use tracker_collectors::{default_brain_dir, sync_antigravity_dir};
+use tracker_core::aggregator::SummaryPeriod;
+use tracker_core::{BudgetUpdate, SourceStream, TrackerDb};
 
 #[derive(Parser)]
 #[command(
     name = "cuota-local",
     version,
-    about = "CLI del Contador Unificado de Consumo IA (Antigravity vs. OpenCode + Bifrost)"
+    about = "CLI nativa del Contador Unificado de Consumo IA (acceso directo a SQLite WAL)"
 )]
 struct Cli {
-    #[arg(long, default_value = "http://127.0.0.1:8090")]
-    url: String,
+    #[arg(long)]
+    db: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -47,7 +49,7 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = PeriodArg::Month)]
         period: PeriodArg,
     },
-    /// Fuerza una sincronización incremental de las sesiones locales de Antigravity.
+    /// Sincroniza directamente las sesiones locales de Antigravity en SQLite.
     Sync,
     /// Configura el límite mensual (USD) y porcentaje de alerta para un flujo.
     Budget {
@@ -62,24 +64,23 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
     let cli = Cli::parse();
-    let client = reqwest::Client::new();
-    let base = cli.url.trim_end_matches('/');
+    let db_path = cli
+        .db
+        .or_else(|| std::env::var("TRACKER_DB_PATH").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("data/usage.db"));
+
+    let db = TrackerDb::connect(&db_path).await?;
 
     match cli.command {
         Commands::Status { period } => {
             let p = match period {
-                PeriodArg::Day => "day",
-                PeriodArg::Month => "month",
-                PeriodArg::All => "all",
+                PeriodArg::Day => SummaryPeriod::Day,
+                PeriodArg::Month => SummaryPeriod::Month,
+                PeriodArg::All => SummaryPeriod::All,
             };
-            let summary: SummaryResponse = client
-                .get(format!("{base}/summary?period={p}"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let summary = db.get_summary(p).await?;
 
             let mut table = Table::new();
             table.load_preset(UTF8_FULL);
@@ -108,14 +109,15 @@ async fn main() -> anyhow::Result<()> {
             println!("{table}");
         }
         Commands::Sync => {
-            let res: Value = client
-                .post(format!("{base}/sync/antigravity"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            println!("Sincronización Antigravity completada: {res}");
+            let Some(dir) = default_brain_dir() else {
+                println!("No se encontró directorio local de Antigravity.");
+                return Ok(());
+            };
+            let report = sync_antigravity_dir(&db, &dir).await?;
+            println!(
+                "Sincronización Antigravity completada: {} archivos revisados, {} eventos nuevos.",
+                report.files_scanned, report.events_inserted
+            );
         }
         Commands::Budget {
             stream,
@@ -128,13 +130,8 @@ async fn main() -> anyhow::Result<()> {
                 monthly_token_limit: None,
                 alert_threshold_pct: alert_pct,
             };
-            client
-                .post(format!("{base}/budgets"))
-                .json(&update)
-                .send()
-                .await?
-                .error_for_status()?;
-            println!("Presupuesto actualizado correctamente.");
+            db.update_budget(&update).await?;
+            println!("Presupuesto actualizado directamente en SQLite.");
         }
     }
 

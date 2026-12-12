@@ -1,7 +1,10 @@
-use crate::aggregator::{BudgetUpdate, StreamSummary, SummaryPeriod, SummaryResponse};
+use crate::aggregator::{
+    BudgetUpdate, DailySeriesPoint, ModelRateRow, StreamSummary, SummaryPeriod, SummaryResponse,
+    UiSettings, UsageEventRow,
+};
 use crate::models::{NewUsageEvent, SourceStream};
 use anyhow::Context;
-use chrono::{Datelike, Utc};
+use chrono::{Datelike, Duration, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::path::Path;
@@ -153,7 +156,6 @@ impl TrackerDb {
             });
         }
 
-        // Orden determinista: Antigravity primero, luego Bifrost Gemini y Bifrost Claude.
         streams.sort_by_key(|s| match s.source_stream {
             SourceStream::AntigravityGeminiPro => 0,
             SourceStream::BifrostOpencodeGemini => 1,
@@ -165,6 +167,180 @@ impl TrackerDb {
             generated_at_utc: now.to_rfc3339(),
             streams,
         })
+    }
+
+    pub async fn get_daily_series(&self, days: i64) -> anyhow::Result<Vec<DailySeriesPoint>> {
+        let cutoff = (Utc::now() - Duration::days(days.max(1)))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                substr(timestamp_utc, 1, 10) AS day,
+                source_stream,
+                COALESCE(SUM(input_tokens + output_tokens), 0) AS total_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+            FROM usage_events
+            WHERE substr(timestamp_utc, 1, 10) >= ?
+            GROUP BY day, source_stream
+            ORDER BY day ASC
+            "#,
+        )
+        .bind(&cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut points = Vec::with_capacity(rows.len());
+        for row in rows {
+            let stream_raw: String = row.get("source_stream");
+            points.push(DailySeriesPoint {
+                day: row.get("day"),
+                source_stream: SourceStream::from_str(&stream_raw)?,
+                total_tokens: row.get("total_tokens"),
+                cost_usd: row.get("cost_usd"),
+            });
+        }
+        Ok(points)
+    }
+
+    pub async fn get_recent_events(
+        &self,
+        stream_filter: Option<SourceStream>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<UsageEventRow>> {
+        let filter_str = stream_filter.map(|s| s.as_str().to_string()).unwrap_or_default();
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, timestamp_utc, source_stream, model_name,
+                input_tokens, output_tokens, cached_tokens,
+                estimated_cost_usd, is_estimated
+            FROM usage_events
+            WHERE (? = '' OR source_stream = ?)
+            ORDER BY timestamp_utc DESC, id DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(&filter_str)
+        .bind(&filter_str)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut list = Vec::with_capacity(rows.len());
+        for row in rows {
+            let stream_raw: String = row.get("source_stream");
+            let est: i64 = row.get("is_estimated");
+            list.push(UsageEventRow {
+                id: row.get("id"),
+                timestamp_utc: row.get("timestamp_utc"),
+                source_stream: SourceStream::from_str(&stream_raw)?,
+                model_name: row.get("model_name"),
+                input_tokens: row.get("input_tokens"),
+                output_tokens: row.get("output_tokens"),
+                cached_tokens: row.get("cached_tokens"),
+                estimated_cost_usd: row.get("estimated_cost_usd"),
+                is_estimated: est != 0,
+            });
+        }
+        Ok(list)
+    }
+
+    pub async fn get_ui_settings(&self) -> anyhow::Result<UiSettings> {
+        let row = sqlx::query(
+            r#"
+            SELECT theme, ui_scale, show_cached_tokens, chart_metric,
+                   color_antigravity, color_bifrost_gemini, color_bifrost_claude
+            FROM ui_settings WHERE id = 1
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(match row {
+            Some(r) => {
+                let scale: f64 = r.get("ui_scale");
+                let cached: i64 = r.get("show_cached_tokens");
+                UiSettings {
+                    theme: r.get("theme"),
+                    ui_scale: scale as f32,
+                    show_cached_tokens: cached != 0,
+                    chart_metric: r.get("chart_metric"),
+                    color_antigravity: r.get("color_antigravity"),
+                    color_bifrost_gemini: r.get("color_bifrost_gemini"),
+                    color_bifrost_claude: r.get("color_bifrost_claude"),
+                }
+            }
+            None => UiSettings::default(),
+        })
+    }
+
+    pub async fn save_ui_settings(&self, settings: &UiSettings) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO ui_settings (
+                id, theme, ui_scale, show_cached_tokens, chart_metric,
+                color_antigravity, color_bifrost_gemini, color_bifrost_claude
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                theme = excluded.theme,
+                ui_scale = excluded.ui_scale,
+                show_cached_tokens = excluded.show_cached_tokens,
+                chart_metric = excluded.chart_metric,
+                color_antigravity = excluded.color_antigravity,
+                color_bifrost_gemini = excluded.color_bifrost_gemini,
+                color_bifrost_claude = excluded.color_bifrost_claude
+            "#,
+        )
+        .bind(&settings.theme)
+        .bind(f64::from(settings.ui_scale))
+        .bind(i64::from(settings.show_cached_tokens))
+        .bind(&settings.chart_metric)
+        .bind(&settings.color_antigravity)
+        .bind(&settings.color_bifrost_gemini)
+        .bind(&settings.color_bifrost_claude)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_model_rates(&self) -> anyhow::Result<Vec<ModelRateRow>> {
+        let rows = sqlx::query(
+            "SELECT pattern, input_per_m, output_per_m, cached_per_m FROM model_rates ORDER BY pattern ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ModelRateRow {
+                pattern: r.get("pattern"),
+                input_per_m: r.get("input_per_m"),
+                output_per_m: r.get("output_per_m"),
+                cached_per_m: r.get("cached_per_m"),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_model_rate(&self, rate: &ModelRateRow) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO model_rates (pattern, input_per_m, output_per_m, cached_per_m)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(pattern) DO UPDATE SET
+                input_per_m = excluded.input_per_m,
+                output_per_m = excluded.output_per_m,
+                cached_per_m = excluded.cached_per_m
+            "#,
+        )
+        .bind(&rate.pattern)
+        .bind(rate.input_per_m)
+        .bind(rate.output_per_m)
+        .bind(rate.cached_per_m)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 
@@ -232,7 +408,7 @@ mod tests {
         };
 
         assert!(db.insert_event(&ev_agy).await?);
-        assert!(!db.insert_event(&ev_agy).await?); // Duplicado rechazado idempotentemente
+        assert!(!db.insert_event(&ev_agy).await?);
         assert!(db.insert_event(&ev_bf_gem).await?);
         assert!(db.insert_event(&ev_bf_cld).await?);
 
@@ -241,6 +417,17 @@ mod tests {
         assert_eq!(summary.streams[0].input_tokens, 1000);
         assert_eq!(summary.streams[1].input_tokens, 2000);
         assert_eq!(summary.streams[2].input_tokens, 4000);
+
+        let series = db.get_daily_series(7).await?;
+        assert_eq!(series.len(), 3);
+
+        let mut custom_ui = db.get_ui_settings().await?;
+        custom_ui.theme = "light".into();
+        custom_ui.color_antigravity = "#FF0000".into();
+        db.save_ui_settings(&custom_ui).await?;
+        let loaded_ui = db.get_ui_settings().await?;
+        assert_eq!(loaded_ui.theme, "light");
+        assert_eq!(loaded_ui.color_antigravity, "#FF0000");
 
         let _ = tokio::fs::remove_file(&db_path).await;
         Ok(())
