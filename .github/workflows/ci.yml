@@ -1,0 +1,41 @@
+name: Rust CI (Windows, Arch/Ubuntu Linux, macOS)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-build:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar toolchain Rust estable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache de Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Verificar formato
+        run: cargo fmt --all -- --check
+      - name: Clippy estricto
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Ejecutar tests del workspace
+        run: cargo test --workspace
+      - name: Compilar binarios release
+        run: cargo build --workspace --release

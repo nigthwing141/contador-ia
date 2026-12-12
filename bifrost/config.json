@@ -1,0 +1,29 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  },
+  "providers": {
+    "google": {
+      "keys": [
+        {
+          "value": "env.BIFROST_GEMINI_API_KEY",
+          "models": ["gemini-2.5-pro", "gemini-2.5-flash"]
+        }
+      ]
+    },
+    "anthropic": {
+      "keys": [
+        {
+          "value": "env.BIFROST_CLAUDE_API_KEY",
+          "models": ["claude-sonnet-4-5", "claude-haiku-4-5"]
+        }
+      ]
+    }
+  },
+  "telemetry": {
+    "enabled": true,
+    "log_tokens": true,
+    "webhook_url": "http://127.0.0.1:8090/ingest/bifrost"
+  }
+}

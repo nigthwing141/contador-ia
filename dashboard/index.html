@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Contador Unificado de Consumo IA — spark 343</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --card: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --warn: #d29922;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    select, button {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .card h2 { margin: 0 0 6px; font-size: 1.1rem; }
+    .badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #21262d;
+      color: var(--muted);
+      margin-bottom: 14px;
+    }
+    .badge.alert { background: rgba(210, 153, 34, 0.2); color: var(--warn); }
+    .metric { display: flex; justify-content: space-between; margin: 6px 0; font-size: 0.95rem; }
+    .metric span:first-child { color: var(--muted); }
+    .bar-bg {
+      height: 8px;
+      background: #21262d;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 12px;
+    }
+    .bar-fill { height: 100%; background: var(--ok); transition: width 0.25s; }
+    .bar-fill.warn { background: var(--warn); }
+    footer { margin-top: 20px; color: var(--muted); font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1 style="margin:0;font-size:1.45rem;">Contador Unificado de Consumo IA</h1>
+      <small style="color:var(--muted);">Protocolo spark 343 — Segregación estricta Antigravity vs. OpenCode + Bifrost</small>
+    </div>
+    <div class="controls">
+      <select id="period">
+        <option value="day">Hoy</option>
+        <option value="month" selected>Mes actual</option>
+        <option value="all">Histórico</option>
+      </select>
+      <button id="syncBtn">Sincronizar Antigravity</button>
+      <button id="refreshBtn">Actualizar</button>
+    </div>
+  </header>
+
+  <main id="cards" class="grid"></main>
+  <footer id="updated"></footer>
+
+  <script>
+    const fmt = new Intl.NumberFormat('es-ES');
+    async function loadSummary() {
+      const period = document.getElementById('period').value;
+      const res = await fetch(`/summary?period=${period}`);
+      const data = await res.json();
+      const root = document.getElementById('cards');
+      root.innerHTML = '';
+
+      for (const s of data.streams) {
+        const pct = Math.min(s.budget_used_pct, 100).toFixed(1);
+        const card = document.createElement('section');
+        card.className = 'card';
+        card.innerHTML = `
+          <h2>${s.label}</h2>
+          <span class="badge ${s.alert_triggered ? 'alert' : ''}">
+            ${s.source_stream} ${s.alert_triggered ? '• ALERTA CUOTA' : ''}
+          </span>
+          <div class="metric"><span>Solicitudes</span><strong>${fmt.format(s.total_requests)}</strong></div>
+          <div class="metric"><span>Tokens entrada</span><strong>${fmt.format(s.input_tokens)}</strong></div>
+          <div class="metric"><span>Tokens salida</span><strong>${fmt.format(s.output_tokens)}</strong></div>
+          <div class="metric"><span>Tokens caché</span><strong>${fmt.format(s.cached_tokens)}</strong></div>
+          <div class="metric"><span>Costo estimado</span><strong>$${s.estimated_cost_usd.toFixed(4)} USD</strong></div>
+          <div class="metric"><span>Límite mensual</span><strong>$${s.monthly_limit_usd.toFixed(2)} USD (${pct}%)</strong></div>
+          <div class="bar-bg"><div class="bar-fill ${s.alert_triggered ? 'warn' : ''}" style="width:${pct}%"></div></div>
+        `;
+        root.appendChild(card);
+      }
+      document.getElementById('updated').textContent = `Última actualización UTC: ${data.generated_at_utc}`;
+    }
+
+    document.getElementById('period').addEventListener('change', loadSummary);
+    document.getElementById('refreshBtn').addEventListener('click', loadSummary);
+    document.getElementById('syncBtn').addEventListener('click', async () => {
+      await fetch('/sync/antigravity', { method: 'POST' });
+      await loadSummary();
+    });
+    loadSummary();
+  </script>
+</body>
+</html>
